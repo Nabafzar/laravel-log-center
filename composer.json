@@ -22,10 +22,11 @@
       "email": "s.a.mahmoudzadeh@gmail.com"
     }
   ],
-  "homepage": "https://github.com/saMahmoudzadeh/laravel-log-center",
+  "homepage": "https://github.com/nabafzar/laravel-log-center",
   "support": {
-    "issues": "https://github.com/saMahmoudzadeh/laravel-log-center/issues",
-    "source": "https://github.com/saMahmoudzadeh/laravel-log-center"
+    "issues": "https://github.com/nabafzar/laravel-log-center/issues",
+    "source": "https://github.com/nabafzar/laravel-log-center",
+    "security": "https://github.com/nabafzar/laravel-log-center/security/policy"
   },
   "autoload": {
     "psr-4": {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Nabafzar\LogCenter\Services;
 
+use Nabafzar\LogCenter\CircuitBreaker\CircuitBreaker;
 use Nabafzar\LogCenter\Contracts\LogDispatcherInterface;
 use Nabafzar\LogCenter\DTO\LogPayload;
 use Nabafzar\LogCenter\DTO\TransportResult;
@@ -23,6 +24,7 @@ final readonly class LogDispatcher implements LogDispatcherInterface
         private TransportManager $transportManager,
         private PayloadProcessor $payloadProcessor,
         private SuppressionManager $suppression,
+        private CircuitBreaker $circuitBreaker = new CircuitBreaker,
     ) {}
 
     public function dispatch(LogPayload $payload): TransportResult
@@ -88,6 +90,17 @@ final readonly class LogDispatcher implements LogDispatcherInterface
      */
     private function attemptSend(LogPayload $payload, string $driverName, ?string $formatterName): TransportResult
     {
+        // The driver failed repeatedly a moment ago: do not wait for its
+        // timeout again. Retryable, so a queued job tries again after backoff.
+        if ($this->circuitBreaker->isOpen($driverName)) {
+            return TransportResult::failed(
+                driver: $driverName,
+                errorMessage: 'Skipped: driver is paused after repeated failures.',
+                retryable: true,
+                meta: ['circuit_open' => true],
+            );
+        }
+
         // An unknown driver, a broken formatter or a custom transport that
         // throws is still a failed send: report it so the fallback runs.
         try {
@@ -95,15 +108,21 @@ final readonly class LogDispatcher implements LogDispatcherInterface
                 ->formatter(name: $formatterName, driver: $driverName)
                 ->format($payload);
 
-            return $this->transportManager->driver($driverName)->send($payload, $message);
+            $result = $this->transportManager->driver($driverName)->send($payload, $message);
         } catch (Throwable $e) {
-            return TransportResult::failed(
+            $result = TransportResult::failed(
                 driver: $driverName,
                 errorMessage: $e->getMessage(),
                 exception: $e,
                 retryable: true,
             );
         }
+
+        if ($result->isFailure() && $result->retryable) {
+            $this->circuitBreaker->recordFailure($driverName);
+        }
+
+        return $result;
     }
 
     /**

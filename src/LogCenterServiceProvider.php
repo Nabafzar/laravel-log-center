@@ -8,6 +8,7 @@ use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Illuminate\Support\ServiceProvider;
 use Nabafzar\LogCenter\Attributes\AttributeResolver;
+use Nabafzar\LogCenter\CircuitBreaker\CircuitBreaker;
 use Nabafzar\LogCenter\Console\Commands\CheckCommand;
 use Nabafzar\LogCenter\Console\Commands\DigestCommand;
 use Nabafzar\LogCenter\Console\Commands\TestLogCommand;
@@ -59,6 +60,8 @@ final class LogCenterServiceProvider extends ServiceProvider
         $this->app->singleton(TransportManager::class);
 
         $this->app->singleton(SuppressionManager::class);
+
+        $this->app->singleton(CircuitBreaker::class);
 
         $this->app->singleton(LogDispatcher::class);
 

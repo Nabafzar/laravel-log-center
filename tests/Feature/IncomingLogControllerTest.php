@@ -136,4 +136,34 @@ final class IncomingLogControllerTest extends TestCase
             'bale_markdown' => ['bale_markdown'],
         ];
     }
+
+    public function test_a_failed_dispatch_does_not_reveal_the_provider_error(): void
+    {
+        $dispatcher = $this->createStub(LogDispatcherInterface::class);
+        $dispatcher->method('dispatch')->willReturn(
+            TransportResult::failed('telegram', 'Telegram token or chat ID is not configured.', retryable: false),
+        );
+        $this->app->instance(LogDispatcherInterface::class, $dispatcher);
+
+        $this->postJson('/incoming-logs', [
+            'level' => 'error',
+            'message' => 'something happened',
+        ], [
+            'X-LogCenter-Token' => 'test-incoming-token',
+        ])->assertStatus(502)
+            ->assertExactJson(['message' => 'Failed to dispatch log.', 'driver' => 'telegram', 'retryable' => false]);
+    }
+
+    public function test_it_rejects_an_oversized_trace_and_too_many_tags(): void
+    {
+        $this->postJson('/incoming-logs', [
+            'level' => 'error',
+            'message' => 'something happened',
+            'trace' => str_repeat('x', 65537),
+            'tags' => array_map('strval', range(1, 21)),
+        ], [
+            'X-LogCenter-Token' => 'test-incoming-token',
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors(['trace', 'tags']);
+    }
 }

@@ -211,4 +211,87 @@ final class PayloadProcessorTest extends TestCase
 
         $this->assertSame(['payments', '42', 'broken ?'], $payload->tags);
     }
+
+    public function test_text_that_defeats_the_quoted_value_pattern_is_still_masked(): void
+    {
+        $processor = new PayloadProcessor;
+
+        // An unclosed quote followed by backslashes, and a very long quoted
+        // value, used to make PCRE give up, and the text went out unmasked.
+        $cases = [
+            'api_key=sk-live-REAL password="'.str_repeat('\\', 60),
+            'api_key=sk-live-REAL password="'.str_repeat('a\\"', 300000).'" end',
+        ];
+
+        foreach ($cases as $message) {
+            $masked = $processor->process($this->makePayload(['message' => $message, 'trace' => $message]));
+
+            $this->assertStringStartsWith('api_key=****** password=******', $masked->message);
+            $this->assertStringNotContainsString('sk-live-REAL', $masked->message);
+            $this->assertStringNotContainsString('sk-live-REAL', (string) $masked->trace);
+        }
+    }
+
+    public function test_an_unclosed_quote_masks_the_rest_of_the_line(): void
+    {
+        $payload = (new PayloadProcessor)->process($this->makePayload([
+            'message' => "token='abc def\nnext line stays",
+        ]));
+
+        $this->assertSame("token=******\nnext line stays", $payload->message);
+    }
+
+    public function test_it_masks_passwords_inside_urls(): void
+    {
+        $cases = [
+            'SQLSTATE: could not connect to mysql://root:p@ss:w0rd@127.0.0.1:3306/app' => 'SQLSTATE: could not connect to mysql://root:******@127.0.0.1:3306/app',
+            'redis://:hunter2@cache:6379 refused' => 'redis://:******@cache:6379 refused',
+            'GET http://host:8080/users/a@b.test failed' => 'GET http://host:8080/users/a@b.test failed',
+        ];
+
+        $processor = new PayloadProcessor;
+
+        foreach ($cases as $message => $expected) {
+            $this->assertSame($expected, $processor->process($this->makePayload(['message' => $message]))->message);
+        }
+
+        $context = $processor->process($this->makePayload(['context' => ['dsn' => 'amqp://app:s3cret@mq/vhost']]))->context;
+
+        $this->assertSame('amqp://app:******@mq/vhost', $context['dsn']);
+    }
+
+    public function test_a_replacement_with_regex_characters_is_used_literally(): void
+    {
+        config()->set('logcenter.mask.replacement', '$1\\0[hidden]');
+
+        $payload = (new PayloadProcessor)->process($this->makePayload(['message' => 'see https://u:pw@host/x']));
+
+        $this->assertSame('see https://u:$1\\0[hidden]@host/x', $payload->message);
+    }
+
+    public function test_it_caps_very_long_messages_and_traces(): void
+    {
+        $long = str_repeat('é', 100000);
+
+        $payload = (new PayloadProcessor)->process($this->makePayload(['message' => $long, 'trace' => $long]));
+
+        $this->assertLessThan(70000, strlen($payload->message));
+        $this->assertStringEndsWith('... [truncated]', $payload->message);
+        $this->assertStringEndsWith('... [truncated]', (string) $payload->trace);
+        $this->assertTrue(mb_check_encoding($payload->message, 'UTF-8'));
+    }
+
+    public function test_default_keys_cover_common_credential_names(): void
+    {
+        // The shipped defaults, not the shorter list the test case sets.
+        config()->set('logcenter.mask.keys', (require __DIR__.'/../../../config/logcenter.php')['mask']['keys']);
+
+        $context = (new PayloadProcessor)->process($this->makePayload(['context' => [
+            'private_key' => 'k', 'aws_credentials' => 'c', 'passwd' => 'p', 'cookie' => 'a=b', 'card_number' => '4111', 'cvv' => '123', 'apikey' => 'x', 'name' => 'kept',
+        ]]))->context;
+
+        $this->assertSame('kept', $context['name']);
+        unset($context['name']);
+        $this->assertSame(['******'], array_values(array_unique($context)));
+    }
 }

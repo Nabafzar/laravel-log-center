@@ -34,6 +34,9 @@ final class LogCenter extends Facade
         $app->instance(LogCenterFake::class, $fake);
         $app->make(TransportFactory::class)->fake(static fn (string $driver): FakeTransport => new FakeTransport($fake, $driver));
         $app['config']->set('logcenter.queue.enabled', false);
+        // A test that makes a driver fail several times must keep seeing the
+        // driver's own failure, not "paused after repeated failures".
+        $app['config']->set('logcenter.circuit_breaker.enabled', false);
 
         return $fake;
     }

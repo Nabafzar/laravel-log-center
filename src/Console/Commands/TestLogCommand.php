@@ -6,6 +6,7 @@ namespace Nabafzar\LogCenter\Console\Commands;
 
 use Illuminate\Console\Command;
 use Monolog\Level;
+use Nabafzar\LogCenter\CircuitBreaker\CircuitBreaker;
 use Nabafzar\LogCenter\DTO\LogPayload;
 use Nabafzar\LogCenter\Services\LogDispatcher;
 use Throwable;
@@ -47,6 +48,14 @@ final class TestLogCommand extends Command
                 'command' => $this->getName(),
             ],
         );
+
+        // A manual test should reach the provider even when the driver was
+        // paused after earlier failures.
+        $driver = $this->resolveOption('driver') ?? config('logcenter.default');
+
+        if (is_string($driver) && trim($driver) !== '') {
+            app(CircuitBreaker::class)->reset(strtolower(trim($driver)));
+        }
 
         try {
             $result = $this->dispatcher->sendNow(

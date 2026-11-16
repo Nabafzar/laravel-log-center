@@ -15,7 +15,7 @@ drivers, configuration, or public contracts change.
 - HTTP client: `guzzlehttp/guzzle` `^7.5|^8.0` (Laravel 10 does not install it by itself; fresh Laravel 13 apps ship Guzzle 8)
 - Monolog: `^3.0`
 - Goal: centralize Laravel log delivery, driver switching, message formatting,
-  masking, optional async dispatch, and later a built-in log viewer.
+  masking, optional async dispatch, and a built-in log viewer.
 
 ## Product Intent
 
@@ -27,7 +27,7 @@ The package should let a Laravel app route log events to configurable transports
 - `mattermost`: send logs to Mattermost incoming webhooks.
 - `webhook`: send logs to a generic HTTP webhook endpoint.
 
-The package should eventually support:
+The package supports:
 
 - driver switching through `LOGCENTER_DRIVER`
 - driver-specific formatters
@@ -101,6 +101,8 @@ Implemented code:
   - `src/Events/LogSuppressed.php`
 - Suppression:
   - `src/Suppression/SuppressionManager.php`
+- Circuit breaker:
+  - `src/CircuitBreaker/CircuitBreaker.php` — cache-backed; `LogDispatcher::attemptSend()` skips a driver whose circuit is open (failed, retryable result with `meta.circuit_open`) and counts retryable failures. Store errors mean "closed". `LogCenter::fake()` turns it off; `logcenter:test-log` resets it
 - Attributes:
   - `src/Attributes/LogTopic.php` — PHP 8 attribute; `topicId` routes to a specific Telegram thread; single `tag` or multiple `tags` map via `drivers.telegram.tag_topics` config on topic-aware drivers, or append `#tag` on non-topic drivers
   - `src/Attributes/AttributeResolver.php` — scanner that finds `#[LogTopic]` in the real call stack, then falls back to the current Laravel route action; result cached per class::method
@@ -123,10 +125,18 @@ Do not assume config entries are implemented. Known gaps and implementation note
   for the entries a page displays. Bump `ParseCache::FORMAT` when the entry
   structure changes. `LogFileRepository` parses Laravel's multi-line exception JSON so viewer
   fingerprints match `LogPayloadFactory` fingerprints — keep both recipes in sync.
-- `LogCenterHandler` requires a `LogDispatcher` constructor argument; verify the
-  Laravel logging integration can instantiate it correctly.
-- Several source files contain mojibake where icons or Persian comments were
-  likely saved with a wrong encoding. Prefer UTF-8 consistently.
+- `LogCenterHandler` takes `LogDispatcher` and `AttributeResolver` from the
+  container (Laravel builds `monolog` driver handlers through it). There is no
+  end-to-end test that logs through a real `logging.channels` entry yet.
+- Viewer and digest parse a whole file into memory. `viewer.max_file_size`
+  (10 MB) and `digest.max_file_size` (100 MB) are the only bounds; the digest
+  on many large files can exceed the CLI memory limit. `LogFileRepository`
+  memoizes one parsed file at a time. `tailFrom()` reads at most
+  `TAIL_MAX_BYTES` (2 MB) per call.
+- The live tail SSE endpoint holds a PHP worker for up to 90 seconds per
+  connection.
+- Suppression uses `has()` then `put()`, which is not atomic: concurrent
+  workers can each send the first occurrence.
 
 ## Architecture
 
@@ -175,6 +185,17 @@ mean "not suppressed", a failed queue push falls back to a synchronous send
 and event listener exceptions are reported with `error_log()` without
 affecting the fallback or the result.
 
+Masking rules (`PayloadProcessor`): keys match by substring; in text the
+pattern uses possessive quantifiers only, so it cannot backtrack; an unclosed
+quote masks to the end of the line; `user:password@` in a URL is always
+masked; a `preg_*` failure must never return the unmasked text (fallback
+pattern, then the replacement string). Message and trace are cut at 64 KB
+before masking. `LogPayloadFactory` replaces a request body over 32 KB with
+an `_omitted` note.
+
+The incoming endpoint never returns `TransportResult::errorMessage` to the
+client.
+
 Transports build failures from exceptions through
 `AbstractTransport::failedFromException()`, which strips configured secrets
 (bot tokens, webhook URLs) from the error message, because Guzzle puts the
@@ -188,6 +209,10 @@ Global keys:
 
 - `failure_channel`: Laravel log channel for Log Center's own problems (undelivered logs, package errors); `src/Logging/FailureLog.php` writes it muted, or to `error_log()` when unset.
 - `default`: active transport driver, defaults to `LOGCENTER_DRIVER` or `null`.
+- `fallback`: driver tried when the primary fails (`LOGCENTER_FALLBACK_DRIVER`).
+- `suppression.enabled`, `suppression.ttl`, `suppression.store`: duplicate suppression by fingerprint.
+- `circuit_breaker.enabled` (default true), `circuit_breaker.threshold` (5), `circuit_breaker.cooldown` (60 s), `circuit_breaker.store`.
+- `queue.tries`, `queue.backoff`: attempts and delays for `DispatchLogJob`.
 - `level`: minimum log level, defaults to `LOGCENTER_LEVEL` or `error`. Enforced by
   `LogCenterHandler::isHandling()` on top of the channel level; the stricter one wins.
 - `formatter`: global formatter, defaults to `LOGCENTER_FORMATTER` or `plain`.
@@ -255,9 +280,18 @@ Global:
 - `LOGCENTER_LEVEL`
 - `LOGCENTER_FAILURE_CHANNEL`
 - `LOGCENTER_FORMATTER`
+- `LOGCENTER_FALLBACK_DRIVER`
+- `LOGCENTER_SUPPRESSION_ENABLED`
+- `LOGCENTER_SUPPRESSION_TTL`
+- `LOGCENTER_SUPPRESSION_STORE`
+- `LOGCENTER_CIRCUIT_BREAKER_ENABLED`
+- `LOGCENTER_CIRCUIT_BREAKER_THRESHOLD`
+- `LOGCENTER_CIRCUIT_BREAKER_COOLDOWN`
+- `LOGCENTER_CIRCUIT_BREAKER_STORE`
 - `LOGCENTER_QUEUE_ENABLED`
 - `LOGCENTER_QUEUE_CONNECTION`
 - `LOGCENTER_QUEUE_NAME`
+- `LOGCENTER_QUEUE_TRIES`
 - `LOGCENTER_TRUNCATE_MESSAGE`
 - `LOGCENTER_TRUNCATE_TRACE`
 - `LOGCENTER_VIEWER_ENABLED`
@@ -428,9 +462,10 @@ Before tagging a release:
 
 - `composer validate` passes.
 - PHP syntax checks pass for all `src` and `config` PHP files.
-- Unit and integration tests pass (currently 346 tests / 957 assertions).
+- Unit and integration tests pass (currently 367 tests / 1059 assertions).
 - README documents installation, Laravel channel setup, environment variables,
   supported drivers, extension examples, and security notes. ✓
+- `SECURITY.md` describes private reporting and the security notes. ✓
 - CHANGELOG.md exists and is up to date. ✓
 - Config does not advertise unimplemented drivers as production-ready. ✓
 - All provider paths referenced by `LogCenterServiceProvider` exist or are

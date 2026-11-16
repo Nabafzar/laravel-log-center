@@ -93,4 +93,43 @@ LOG);
 
         return [$file, new LogFileRepository];
     }
+
+    public function test_one_tail_call_reads_only_the_newest_part_of_a_large_file(): void
+    {
+        $directory = storage_path('logs/logcenter-edge-tests');
+        @mkdir($directory, 0777, true);
+        $file = $directory.'/large.log';
+
+        $lines = [];
+        for ($i = 0; $i < 30000; $i++) {
+            $lines[] = '[2026-05-08 10:00:00] local.ERROR: Entry '.$i.' '.str_repeat('x', 80);
+        }
+        file_put_contents($file, implode("\n", $lines)."\n");
+        config()->set('logcenter.viewer.paths', [$directory]);
+        config()->set('logcenter.viewer.max_file_size', 1024);
+
+        $size = filesize($file);
+        $this->assertGreaterThan(3 * 1024 * 1024, $size);
+
+        $result = (new LogFileRepository)->tailFrom($file, 0);
+
+        $this->assertTrue($result['skipped']);
+        $this->assertSame($size, $result['offset']);
+        $this->assertLessThan(25000, count($result['entries']));
+        $this->assertSame('Entry 29999 '.str_repeat('x', 80), end($result['entries'])['message']);
+        // The chunk starts mid-line; the partial line must not become an entry.
+        $this->assertMatchesRegularExpression('/^Entry \d+ x{80}$/', $result['entries'][0]['message']);
+
+        @unlink($file);
+    }
+
+    public function test_stream_wrapper_and_null_byte_paths_are_never_opened(): void
+    {
+        $repository = new LogFileRepository;
+
+        foreach (['ftp://127.0.0.1/laravel.log', 'phar:///tmp/x.phar/laravel.log', "laravel.log\0.txt", 'php://filter/resource=/etc/passwd'] as $file) {
+            $this->assertNull($repository->path($file));
+            $this->assertSame(['entries' => [], 'offset' => 0, 'rotated' => false], $repository->tailFrom($file, 0));
+        }
+    }
 }

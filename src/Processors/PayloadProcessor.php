@@ -23,6 +23,18 @@ final class PayloadProcessor
     private ?bool $cachedCaseSensitive = null;
 
     /**
+     * Longest message or trace kept, in bytes. Formatters cut far below this;
+     * the cap bounds masking time, queue job size and webhook bodies when an
+     * exception carries megabytes of text (a bulk-insert QueryException).
+     */
+    private const MAX_TEXT_BYTES = 65536;
+
+    private const TEXT_TRUNCATED_MARKER = PHP_EOL.'... [truncated]';
+
+    /** Credentials inside a URL: `scheme://user:password@host`. */
+    private const URL_CREDENTIALS_PATTERN = '/(?<=:\/\/)([^\/\s:@]*+):[^\/\s]*@/';
+
+    /**
      * Register a custom enricher that runs before masking on every dispatch.
      *
      * Call this from a ServiceProvider::boot() to inject extra context such as
@@ -44,7 +56,7 @@ final class PayloadProcessor
 
         return new LogPayload(
             level: $payload->level,
-            message: $this->maskText($payload->message),
+            message: (string) $this->maskText($this->limitText($payload->message)),
             channel: $payload->channel,
             datetime: $payload->datetime,
             exception: $this->maskNullableArray($payload->exception),
@@ -53,7 +65,7 @@ final class PayloadProcessor
             environment: $payload->environment,
             application: $payload->application,
             source: $payload->source,
-            trace: $this->maskText($payload->trace),
+            trace: $this->maskText($this->limitText($payload->trace)),
             fingerprint: $payload->fingerprint,
             tags: $this->normalizeTags($payload->tags),
             labels: $this->maskArray($payload->labels),
@@ -102,25 +114,47 @@ final class PayloadProcessor
         }
 
         $text = $this->scrub($text);
+        $text = preg_replace(self::URL_CREDENTIALS_PATTERN, '$1:'.$this->escapedReplacement().'@', $text)
+            ?? $this->replacement();
         $pattern = $this->pattern();
 
         if ($pattern === null) {
             return $text;
         }
 
-        return preg_replace_callback(
+        $masked = preg_replace_callback(
             $pattern,
             function (array $matches): string {
-                $quote = $matches[3] ?? '';
-                $scheme = $matches[4] ?? '';
+                $quote = ($matches['double'] ?? '') !== '' ? '"' : (($matches['single'] ?? '') !== '' ? "'" : '');
 
                 // Keep the quotes and the auth scheme, mask only the value.
-                $value = $quote !== '' ? $quote.$this->replacement().$quote : $scheme.$this->replacement();
+                $value = $quote !== ''
+                    ? $quote.$this->replacement().$quote
+                    : ($matches['scheme'] ?? '').$this->replacement();
 
-                return $matches[1].$matches[2].$value;
+                return $matches['key'].$matches['separator'].$value;
             },
             $text,
-        ) ?? $text;
+        );
+
+        // Masking must fail closed. When PCRE gives up (backtrack or JIT stack
+        // limit), hide the rest of every line that names a sensitive key, and
+        // if even that fails send no text at all rather than the unmasked one.
+        return $masked
+            ?? preg_replace($this->fallbackPattern(), '$1$2'.$this->escapedReplacement(), $text)
+            ?? $this->replacement();
+    }
+
+    /**
+     * Cut on a character boundary; the text is scrubbed to valid UTF-8 later.
+     */
+    private function limitText(?string $text): ?string
+    {
+        if ($text === null || strlen($text) <= self::MAX_TEXT_BYTES) {
+            return $text;
+        }
+
+        return mb_strcut($this->scrub($text), 0, self::MAX_TEXT_BYTES, 'UTF-8').self::TEXT_TRUNCATED_MARKER;
     }
 
     /**
@@ -198,11 +232,24 @@ final class PayloadProcessor
 
         $flags = $this->caseSensitive() ? '' : 'i';
 
-        // The value is a quoted string (spaces and escaped quotes included), or
-        // a bare word after an optional auth scheme, so `Authorization: Bearer
-        // xyz` masks the token rather than the word "Bearer".
-        return $this->cachedPattern = '/('.implode('|', $escaped).')(["\']?\s*[:=]\s*)'
-            .'(?:(["\'])(?:\\\\.|(?!\3).)*\3|((?i:bearer|basic|digest|token)\s+)?[^&\s,"\']+)/'.$flags;
+        // The value is a quoted string (spaces and escaped quotes included), a
+        // bare word after an optional auth scheme (so `Authorization: Bearer
+        // xyz` masks the token rather than the word "Bearer"), or, for a quote
+        // that never closes, the rest of the line. Possessive quantifiers keep
+        // the match linear: no input can make it backtrack.
+        return $this->cachedPattern = '/(?<key>'.implode('|', $escaped).')(?<separator>["\']?\s*[:=]\s*)(?:'
+            .'(?<double>")[^"\\\\]*+(?:\\\\.[^"\\\\]*+)*+"'
+            ."|(?<single>')[^'\\\\]*+(?:\\\\.[^'\\\\]*+)*+'"
+            .'|(?<scheme>(?i:bearer|basic|digest|token)\s+)?[^&\s,"\']++'
+            .'|["\'][^\r\n]*+'
+            .')/s'.$flags;
+    }
+
+    private function fallbackPattern(): string
+    {
+        $escaped = array_map(static fn (string $key) => preg_quote($key, '/'), $this->keys());
+
+        return '/('.implode('|', $escaped).')(["\']?\s*[:=]\s*)[^\r\n]*+/'.($this->caseSensitive() ? '' : 'i');
     }
 
     /**
@@ -224,7 +271,14 @@ final class PayloadProcessor
             'refresh_token',
             'authorization',
             'api_key',
+            'apikey',
             'secret',
+            'private_key',
+            'credential',
+            'passwd',
+            'cookie',
+            'card_number',
+            'cvv',
         ]);
 
         if (! is_array($keys)) {
@@ -240,6 +294,12 @@ final class PayloadProcessor
     private function replacement(): string
     {
         return $this->cachedReplacement ??= (string) config('logcenter.mask.replacement', '******');
+    }
+
+    /** The replacement, safe to use inside a preg_replace() replacement string. */
+    private function escapedReplacement(): string
+    {
+        return addcslashes($this->replacement(), '\\$');
     }
 
     private function caseSensitive(): bool

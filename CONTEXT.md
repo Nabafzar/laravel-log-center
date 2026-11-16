@@ -62,11 +62,13 @@ src/
 ├── Managers/
 │   └── TransportManager.php
 ├── Processors/
-│   └── PayloadProcessor.php        ← فقط masking — pipeline قابل توسعه نیست فعلاً
+│   └── PayloadProcessor.php        ← enrichers (addEnricher) + masking + سقف طول message/trace
 ├── Services/
 │   └── LogDispatcher.php           ← dispatch + sendNow + fallback + queue
 ├── Suppression/
 │   └── SuppressionManager.php      ← cache-based dedup با fingerprint + TTL
+├── CircuitBreaker/
+│   └── CircuitBreaker.php          ← توقف موقت driver بعد از خطاهای پیاپی retryable (cache-based)
 ├── Transports/
 │   ├── AbstractTransport.php
 │   ├── Bale/BaleTransport.php
@@ -98,6 +100,7 @@ Laravel Log::error("msg", [...])
       → sendNow()
           → PayloadProcessor::process()   ← masking
           → SuppressionManager::isSuppressed()   ← چک dedup
+          → CircuitBreaker::isOpen(driver)   ← اگر driver متوقف شده باشد ارسال نمی‌شود (fallback اجرا می‌شود)
           → TransportManager::formatter() + driver()
           → Formatter::format(LogPayload) → FormattedMessage
           → Transport::send(LogPayload, FormattedMessage) → TransportResult
@@ -116,6 +119,7 @@ Laravel Log::error("msg", [...])
 | Queue async dispatch                  | ✅ کامل                                      |
 | Fallback driver                       | ✅ کامل                                      |
 | Suppression (dedup by fingerprint)    | ✅ کامل                                      |
+| Circuit breaker                       | ✅ کامل                                      |
 | `#[LogTopic]` attribute routing       | ✅ کامل                                      |
 | Telegram transport (با topic routing) | ✅ کامل                                      |
 | Bale transport                        | ✅ کامل                                      |

@@ -59,6 +59,25 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Circuit Breaker
+    |--------------------------------------------------------------------------
+    |
+    | When a driver fails `threshold` times within `cooldown` seconds with a
+    | retryable error (timeout, HTTP 429 or 5xx), sends to it are skipped for
+    | `cooldown` seconds instead of waiting for the timeout on every log. The
+    | fallback driver still runs. State is kept in the cache: use a store all
+    | workers share (null = default cache store).
+    |
+    */
+    'circuit_breaker' => [
+        'enabled' => env('LOGCENTER_CIRCUIT_BREAKER_ENABLED', true),
+        'threshold' => env('LOGCENTER_CIRCUIT_BREAKER_THRESHOLD', 5),
+        'cooldown' => env('LOGCENTER_CIRCUIT_BREAKER_COOLDOWN', 60), // seconds
+        'store' => env('LOGCENTER_CIRCUIT_BREAKER_STORE', null),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Minimum Log Level
     |--------------------------------------------------------------------------
     |
@@ -106,6 +125,13 @@ return [
     | A key matches when its name contains one of these, so 'password' also
     | masks 'current_password' and 'token' also masks 'api_token'.
     |
+    | The same keys are masked inside text (`password=...`, `"token":"..."`,
+    | `Authorization: Bearer ...`), and the password of a URL such as
+    | `mysql://user:password@host` is always masked.
+    |
+    | A published config replaces this list as a whole: keep the defaults you
+    | still want when you add your own keys.
+    |
     */
 
     'mask' => [
@@ -120,7 +146,14 @@ return [
             'refresh_token',
             'authorization',
             'api_key',
+            'apikey',
             'secret',
+            'private_key',
+            'credential',
+            'passwd',
+            'cookie',
+            'card_number',
+            'cvv',
         ],
     ],
 

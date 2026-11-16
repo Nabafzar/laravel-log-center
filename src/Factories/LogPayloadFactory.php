@@ -14,6 +14,9 @@ use Throwable;
 
 final class LogPayloadFactory
 {
+    /** Largest request body (as JSON) copied into a payload. */
+    private const MAX_REQUEST_BODY_BYTES = 32768;
+
     public static function fromLogRecord(LogRecord $record, ?LogTopic $topic = null): LogPayload
     {
         $context = $record->context;
@@ -185,6 +188,13 @@ final class LogPayloadFactory
             $request->json()->all(),
         );
         $user = self::resolveUser($request);
+        $bodySize = strlen((string) json_encode($body, JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
+
+        // The body travels with every log: onto the queue and to the webhook.
+        // A large upload or import would make each of those megabytes big.
+        if ($bodySize > self::MAX_REQUEST_BODY_BYTES) {
+            $body = ['_omitted' => 'Request body of '.$bodySize.' bytes is over the '.self::MAX_REQUEST_BODY_BYTES.' byte limit.'];
+        }
 
         return self::normalizeRequestArray(array_filter([
             'ip' => $request->ip(),

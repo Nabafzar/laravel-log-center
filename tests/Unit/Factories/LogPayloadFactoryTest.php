@@ -338,4 +338,15 @@ final class LogPayloadFactoryTest extends TestCase
 
         $this->assertSame('https://example.com/webhook', $payload->request['url'] ?? null);
     }
+
+    public function test_a_very_large_request_body_is_left_out_of_the_payload(): void
+    {
+        $request = Request::create('/import', 'POST', ['rows' => str_repeat('x', 40000), 'password' => 'hunter2']);
+
+        $payload = LogPayloadFactory::fromLogRecord($this->makeRecord(['request' => $request]));
+
+        $this->assertSame(['_omitted'], array_keys($payload->request['body']));
+        $this->assertStringContainsString('32768 byte limit', $payload->request['body']['_omitted']);
+        $this->assertSame('POST', $payload->request['method']);
+    }
 }

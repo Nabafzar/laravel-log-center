@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file. Releases follow
 
 ## [Unreleased]
 
+### Security
+
+- **Secret masking could be switched off by the text itself** — an unclosed quote followed by backslashes, or a very long quoted value after a sensitive key, made the masking pattern fail, and the whole message or trace was then sent unmasked. The pattern no longer backtracks, an unclosed quote masks the rest of its line, and masking now fails closed: text that cannot be processed is replaced, never sent as it is
+- **Passwords in URLs are masked** — `mysql://user:password@host`, `redis://:password@host` and similar, in messages, traces and array values, whatever the key list
+- **More default mask keys** — `apikey`, `private_key`, `credential`, `passwd`, `cookie`, `card_number`, `cvv`
+- **Live tail could load a whole log into memory** — `tail` and `tail/poll` skip `viewer.max_file_size`, and `offset=0` read the file to its end. One call now reads at most the newest 2 MB and reports `"skipped": true` when it left older entries out
+- **Viewer file names** — a `file` value with a stream wrapper (`ftp://`, `phar://`, `php://`) is rejected before any filesystem call, and a null byte answers 404 instead of a server error
+- **Viewer response headers** — `Cache-Control: no-store`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on every viewer response
+- **Incoming endpoint** — a failed delivery no longer returns the provider's error text to the client (it answers `Failed to dispatch log.`; details stay in the failure channel). `trace` is limited to 65,536 characters and `tags` to 20 items
+- Added `SECURITY.md`
+
+### Added
+
+- **Circuit breaker** — after 5 retryable failures of a driver within 60 seconds (timeout, HTTP 429 or 5xx), sends to it are skipped for 60 seconds instead of waiting for the timeout on every log; the fallback driver still runs. On by default: `LOGCENTER_CIRCUIT_BREAKER_ENABLED`, `_THRESHOLD`, `_COOLDOWN`, `_STORE`. `logcenter:test-log` resets it, and `LogCenter::fake()` turns it off
+
+### Changed
+
+- Messages and traces longer than 64 KB are cut before masking, and a request body larger than 32 KB is replaced by a note, so one log cannot put megabytes on the queue or into a webhook call
+- The viewer keeps the parsed entries of one file in memory at a time; a search across many large files no longer holds all of them
+- `LogDispatcher` takes an optional fourth constructor argument (`CircuitBreaker`)
+- `composer.json` links point to `nabafzar/laravel-log-center`
+
 ## [1.0.0] — 2026-10-11
 
 First stable release.

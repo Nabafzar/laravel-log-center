@@ -19,11 +19,34 @@ final class AuthorizeLogViewer
 {
     public const GATE = 'viewLogCenter';
 
+    private const HEADERS = [
+        'X-Frame-Options' => 'DENY',
+        'X-Content-Type-Options' => 'nosniff',
+        'Referrer-Policy' => 'no-referrer',
+    ];
+
     public function handle(Request $request, Closure $next): Response
     {
         abort_unless($this->allowed($request), Response::HTTP_FORBIDDEN);
 
-        return $next($request);
+        $response = $next($request);
+
+        // Log contents are sensitive: keep them out of shared and browser
+        // caches, out of frames on other sites, and keep the page URL (file
+        // path, search term) out of the Referer header.
+        foreach (self::HEADERS as $name => $value) {
+            if (! $response->headers->has($name)) {
+                $response->headers->set($name, $value);
+            }
+        }
+
+        // Symfony always fills in a Cache-Control default, so it cannot be
+        // tested with has(); the live tail stream already sends no-store.
+        if (! str_contains((string) $response->headers->get('Cache-Control'), 'no-store')) {
+            $response->headers->set('Cache-Control', 'no-store, private');
+        }
+
+        return $response;
     }
 
     private function allowed(Request $request): bool

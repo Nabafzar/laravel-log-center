@@ -58,9 +58,10 @@ sequenceDiagram
     Handler->>AttrRes: resolve() — scan call stack for #[LogTopic]
     AttrRes-->>Handler: topicId / tag(s)
     Handler->>Factory: build(LogRecord) → LogPayload
-    Note over Factory: lifts exception, request, user from context<br/>applies PayloadProcessor (masking)
-    Factory-->>Handler: LogPayload (masked)
+    Note over Factory: lifts exception, request, user from context
+    Factory-->>Handler: LogPayload
     Handler->>Dispatcher: dispatch(LogPayload)
+    Note over Dispatcher: PayloadProcessor enriches and masks the payload<br/>before it is queued and again before it is sent
 
     alt Queue enabled
         Dispatcher->>Queue: push DispatchLogJob
@@ -75,6 +76,7 @@ sequenceDiagram
     Manager->>TrFactory: make(driverName)
     TrFactory-->>Manager: Transport instance
 
+    Note over Dispatcher: CircuitBreaker: a driver paused after repeated<br/>retryable failures is skipped (failed result, fallback runs)
     Dispatcher->>Formatter: format(LogPayload) → FormattedMessage
     Note over Formatter: tags rendered as #hashtags by the formatter
     Dispatcher->>Transport: send(FormattedMessage) → TransportResult
@@ -510,9 +512,11 @@ with `LOGCENTER_FORMATTER=name` or a driver's `formatter` key.
 ## Hard Rules
 
 1. **Mask before format** — `PayloadProcessor` must run before any formatter or transport sees the payload.
-2. **No recursive logging** — `LogCenterHandler` error paths must use `error_log()`, never `Log::*()`.
+2. **No recursive logging** — `LogCenterHandler` error paths must report through `FailureLog::write()` (muted failure channel or `error_log()`), never `Log::*()` directly.
 3. **No real HTTP in tests** — use Laravel's `Http::fake()`.
 4. **strict_types=1** — all new PHP files must declare strict types.
+5. **Masking fails closed** — a failed `preg_*` call in `PayloadProcessor` must never return the unmasked text.
+6. **Bounded reads** — viewer endpoints never read more than a configured or fixed number of bytes from a file the client names.
 
 ---
 
@@ -532,6 +536,7 @@ with `LOGCENTER_FORMATTER=name` or a driver's `formatter` key.
 | Log Viewer (web UI) | ✅ Complete (parse cache for large files) |
 | Incoming log ingress | ✅ Complete |
 | Events (dispatched/failed/suppressed) | ✅ Complete |
+| Fallback driver, suppression, circuit breaker | ✅ Complete |
 | `FormatterFactory::extend()` | ✅ Complete |
 | Log digest (`logcenter:digest`) | ✅ Complete |
 | End-to-end Laravel channel integration tests | ⚠️ Planned |

@@ -348,4 +348,30 @@ LOG);
             'poll array offset' => ['/log-viewer/tail/poll?offset[]=1'],
         ];
     }
+
+    public function test_viewer_responses_are_not_cached_or_framed(): void
+    {
+        $directory = $this->logDirectory('logcenter-feature-header-tests');
+        $file = $directory.'/headers.log';
+        file_put_contents($file, "[2026-05-08 10:00:00] local.ERROR: Header check\n");
+        config()->set('logcenter.viewer.paths', [$directory]);
+
+        foreach (['/log-viewer', '/log-viewer/download?file='.urlencode($file), '/log-viewer/tail/poll?file='.urlencode($file)] as $url) {
+            $response = $this->get($url)->assertOk();
+
+            $this->assertStringContainsString('no-store', (string) $response->headers->get('Cache-Control'), $url);
+            $this->assertSame('DENY', $response->headers->get('X-Frame-Options'), $url);
+            $this->assertSame('nosniff', $response->headers->get('X-Content-Type-Options'), $url);
+            $this->assertSame('no-referrer', $response->headers->get('Referrer-Policy'), $url);
+        }
+    }
+
+    public function test_a_null_byte_or_stream_wrapper_in_the_file_name_is_a_404(): void
+    {
+        $this->get('/log-viewer?file='.urlencode("laravel.log\0"))->assertNotFound();
+        $this->get('/log-viewer/download?file='.urlencode('ftp://127.0.0.1/laravel.log'))->assertNotFound();
+        $this->getJson('/log-viewer/tail/poll?file='.urlencode("laravel.log\0"))
+            ->assertOk()
+            ->assertJson(['entries' => [], 'offset' => 0]);
+    }
 }

@@ -11,8 +11,16 @@ use Throwable;
 final class LogFileRepository
 {
     /**
-     * Parsed entries per file for the lifetime of this instance (one request).
-     * Keyed by path and invalidated when the file's size or mtime changes.
+     * Most bytes one tail call reads. Tail skips viewer.max_file_size and the
+     * offset comes from the client, so without a cap `offset=0` on a multi-GB
+     * log would load the whole file into memory.
+     */
+    private const TAIL_MAX_BYTES = 2 * 1024 * 1024;
+
+    /**
+     * Parsed entries of the file read last, for the lifetime of this instance
+     * (one request). Keyed by path and invalidated when the file's size or
+     * mtime changes.
      *
      * @var array<string, array{signature: string, entries: Collection}>
      */
@@ -271,7 +279,7 @@ final class LogFileRepository
     {
         $file = trim($file);
 
-        if ($file === '') {
+        if (! $this->isLocalPath($file)) {
             return null;
         }
 
@@ -365,7 +373,9 @@ final class LogFileRepository
         }
 
         $entries = collect($entries);
-        $this->parsed[$path] = ['signature' => $signature, 'entries' => $entries];
+        // Keep one file only: a search walks every file in the sidebar, and
+        // holding all of their entries at once can exhaust the memory limit.
+        $this->parsed = [$path => ['signature' => $signature, 'entries' => $entries]];
 
         return $entries;
     }
@@ -869,10 +879,15 @@ final class LogFileRepository
      * than viewer.max_file_size — the size guard is intentionally skipped for
      * incremental tail reads.
      *
-     * @return array{entries: list<array<string,mixed>>, offset: int, rotated: bool}
+     * One call reads at most TAIL_MAX_BYTES: when more is waiting, the older
+     * part is skipped (`skipped` is true) and only the newest entries are
+     * returned.
+     *
+     * @return array{entries: list<array<string,mixed>>, offset: int, rotated: bool, skipped?: bool}
      */
     public function tailFrom(string $file, int $offset): array
     {
+        $offset = max(0, $offset);
         $path = $this->resolvePathForTail($file);
 
         if ($path === null) {
@@ -901,15 +916,25 @@ final class LogFileRepository
             return ['entries' => [], 'offset' => $offset, 'rotated' => false];
         }
 
+        $skipped = $size - $offset > self::TAIL_MAX_BYTES;
+
+        if ($skipped) {
+            // Lines before the first header in the chunk are dropped by the
+            // parser below, so starting mid-entry is safe here.
+            $offset = $size - self::TAIL_MAX_BYTES;
+        }
+
         // If $offset lands mid-entry (e.g. a previous poll captured only the header
         // of a long stack trace and the continuation lines were written afterwards),
         // backtrack to the start of the enclosing entry so those lines are not lost.
-        $safeOffset = $offset > 0
+        $safeOffset = $offset > 0 && ! $skipped
             ? $this->findLastEntryStart($path, $offset)
-            : 0;
+            : $offset;
 
+        // The file can grow between filesize() and the read: never read past
+        // the size reported back as the next offset.
         fseek($handle, $safeOffset);
-        $chunk = stream_get_contents($handle);
+        $chunk = stream_get_contents($handle, $size - $safeOffset);
         fclose($handle);
 
         if ($chunk === false || $chunk === '') {
@@ -963,7 +988,7 @@ final class LogFileRepository
             $entries[] = $this->buildEntry($current);
         }
 
-        return ['entries' => $entries, 'offset' => $size, 'rotated' => $rotated];
+        return ['entries' => $entries, 'offset' => $size, 'rotated' => $rotated, 'skipped' => $skipped];
     }
 
     /**
@@ -1011,7 +1036,7 @@ final class LogFileRepository
     {
         $file = trim($file);
 
-        if ($file === '') {
+        if (! $this->isLocalPath($file)) {
             return null;
         }
 
@@ -1042,6 +1067,17 @@ final class LogFileRepository
         }
 
         return null;
+    }
+
+    /**
+     * The file name comes from the query string. A stream wrapper URL
+     * (`ftp://`, `phar://`) would make is_file() open a connection or parse an
+     * archive before the path is checked against the roots, and a null byte
+     * makes the filesystem functions throw.
+     */
+    private function isLocalPath(string $file): bool
+    {
+        return $file !== '' && ! str_contains($file, '://') && ! str_contains($file, "\0");
     }
 
     private function normalizeFingerprintFilter(mixed $fingerprint): string

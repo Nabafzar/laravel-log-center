@@ -35,9 +35,9 @@ final class IncomingLogController extends Controller
             'environment' => ['sometimes', 'nullable', 'string', 'max:100'],
             'application' => ['sometimes', 'nullable', 'string', 'max:100'],
             'source' => ['sometimes', 'nullable', 'string', 'max:100'],
-            'trace' => ['sometimes', 'nullable', 'string'],
+            'trace' => ['sometimes', 'nullable', 'string', 'max:65536'],
             'fingerprint' => ['sometimes', 'nullable', 'string', 'max:128'],
-            'tags' => ['sometimes', 'nullable', 'array'],
+            'tags' => ['sometimes', 'nullable', 'array', 'max:20'],
             'tags.*' => ['string', 'max:100'],
             'labels' => ['sometimes', 'nullable', 'array'],
             'request' => ['sometimes', 'nullable', 'array'],
@@ -62,8 +62,12 @@ final class IncomingLogController extends Controller
                 ? Response::HTTP_SERVICE_UNAVAILABLE
                 : Response::HTTP_BAD_GATEWAY;
 
+            // The provider's error text describes this server's setup (which
+            // credential is missing, what the provider answered). It is already
+            // recorded by the failure log; the remote client only needs to know
+            // whether to retry.
             return response()->json([
-                'message' => $result->errorMessage ?? 'Failed to dispatch log.',
+                'message' => 'Failed to dispatch log.',
                 'driver' => $result->driver,
                 'retryable' => $result->retryable,
             ], $status);

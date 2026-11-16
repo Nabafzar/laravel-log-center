@@ -25,6 +25,7 @@ Log::error('Payment gateway timeout', ['order_id' => 'ORD-999']);
 - 🔒 **Secret masking** — keys *and* in-message patterns are masked before formatting, queuing, or sending.
 - ⚡ **Async dispatch** — push delivery onto a queue so logging never blocks a request.
 - 🛟 **Fallback transport** — automatically retry through a second driver when the primary fails.
+- 🔌 **Circuit breaker** — stop waiting on a destination that is down; resume automatically.
 - 🔕 **Alert suppression** — collapse duplicate errors within a TTL window to stop notification floods.
 - 📊 **Daily / weekly digest** — a summary of entry counts and the top issues, sent through your driver.
 - 🧩 **Payload enrichment** — attach git SHA, hostname, or any context to every log.
@@ -86,6 +87,7 @@ providers**, that is what this package adds on top of Monolog.
 - [Formatters](#formatters)
 - [Queue Dispatch](#queue-dispatch)
 - [Fallback Transport](#fallback-transport)
+- [Circuit Breaker](#circuit-breaker)
 - [Failure Channel](#failure-channel)
 - [Alert Suppression](#alert-suppression)
 - [Log Digest](#log-digest)
@@ -99,6 +101,7 @@ providers**, that is what this package adds on top of Monolog.
 - [Custom Formatters](#custom-formatters)
 - [Testing Your App](#testing-your-app)
 - [Testing](#testing)
+- [Running at Scale](#running-at-scale)
 
 ## Requirements
 
@@ -341,7 +344,8 @@ fire a `LogDispatchFailed` event.
 > **Use the queue in production.** Without it, logs are sent during the request that wrote them.
 > That costs nothing while the destination is healthy, but if it accepts the connection and then
 > stops answering, every request that logs an error waits for the driver timeout (5 s by default)
-> before the user gets a response — plus the same again when a fallback driver is configured. If
+> before the user gets a response — plus the same again when a fallback driver is configured. The
+> [circuit breaker](#circuit-breaker) limits this to the first few failures, but does not remove it. If
 > you send synchronously, keep the timeouts short (`LOGCENTER_TELEGRAM_TIMEOUT`,
 > `LOGCENTER_BALE_TIMEOUT`, `LOGCENTER_MATTERMOST_TIMEOUT`, `LOGCENTER_WEBHOOK_TIMEOUT`).
 
@@ -356,6 +360,32 @@ LOGCENTER_FALLBACK_DRIVER=webhook
 
 The fallback must differ from the primary driver. Any failed send triggers it — a timeout, HTTP
 429 or 5xx, and also a configuration error such as a wrong token (4xx) — so the alert still gets out.
+
+## Circuit Breaker
+
+When a destination is down, every log would otherwise wait for the driver timeout: seconds added to
+each failing request, or a queue worker held for the same time on every attempt. The circuit breaker
+(on by default) stops that. After 5 retryable failures (timeout, HTTP 429 or 5xx) of one driver
+within 60 seconds, sends to that driver are skipped for 60 seconds, then tried again.
+
+```dotenv
+LOGCENTER_CIRCUIT_BREAKER_ENABLED=true     # default: true
+LOGCENTER_CIRCUIT_BREAKER_THRESHOLD=5      # retryable failures before the driver is paused
+LOGCENTER_CIRCUIT_BREAKER_COOLDOWN=60      # seconds: the counting window and the pause
+LOGCENTER_CIRCUIT_BREAKER_STORE=redis      # null = app's default cache store
+```
+
+While a driver is paused:
+
+- the fallback driver still receives the log;
+- a skipped send counts as a failed, retryable send (`$result->meta['circuit_open']` is `true`), so
+  queued logs are retried after their backoff and `LogDispatchFailed` fires as usual;
+- the pause is written once to the [failure channel](#failure-channel);
+- `php artisan logcenter:test-log` resets the breaker for its driver before sending.
+
+Configuration errors (HTTP 4xx, missing credentials) never pause a driver. The state is kept in the
+cache, so use a store that all workers share; if the store is unavailable, sending continues as if
+the breaker were off.
 
 ## Failure Channel
 
@@ -456,7 +486,8 @@ Sensitive values are masked before formatting, queue dispatch, and sending — i
 arrays and message string patterns.
 
 **Default masked keys:** `password`, `password_confirmation`, `token`, `access_token`,
-`refresh_token`, `authorization`, `api_key`, `secret`
+`refresh_token`, `authorization`, `api_key`, `apikey`, `secret`, `private_key`, `credential`,
+`passwd`, `cookie`, `card_number`, `cvv`
 
 A key is masked when its name *contains* one of these (case-insensitive by default), so `password`
 also covers `current_password` and `new_password`, and `token` covers `api_token` and Laravel's
@@ -469,6 +500,28 @@ CSRF `_token`.
     'case_sensitive' => false,
 ],
 ```
+
+> A published `config/logcenter.php` replaces the key list as a whole. Keep the defaults you still
+> want when you add your own keys.
+
+What is masked:
+
+| Where | Example | Result |
+|---|---|---|
+| Array keys (context, extra, request, user, exception, labels, meta), at any depth | `['api_token' => 'abc']` | `['api_token' => '******']` |
+| `key=value` and `key: value` in the message and trace | `password=hunter2&x=1` | `password=******&x=1` |
+| Quoted values, JSON included | `{"password":"a b"}` | `{"password":"******"}` |
+| Auth headers | `Authorization: Bearer eyJ...` | `Authorization: Bearer ******` |
+| Passwords in URLs (always, whatever the key list) | `mysql://root:secret@db/app` | `mysql://root:******@db/app` |
+
+Masking fails closed: if a text cannot be processed, it is replaced rather than sent unmasked.
+
+Limits to know about:
+
+- Masking works on key names and on the patterns above. A secret with no key next to it (a bare token
+  in a sentence, a card number in free text) is not recognized. Do not put secrets in log messages.
+- Messages and traces longer than 64 KB are cut before masking, and a request body larger than 32 KB
+  is replaced by a short note, so one log cannot put megabytes on the queue or into a webhook call.
 
 ## Payload Enrichment
 
@@ -639,6 +692,10 @@ so guests are redirected to log in first. If your app has no `login` route (an A
 example), guests get a 401 instead of an error. Inside a directory listed in `viewer.paths`, only `*.log`
 files can be opened, downloaded or tailed.
 
+Every viewer response is sent with `Cache-Control: no-store`, `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`, because the pages contain log
+data and the URL contains the file path and search term.
+
 **Live Tail** — click the **Live** button to stream new entries in real time via SSE (falls back
 to polling automatically).
 
@@ -647,6 +704,14 @@ For non-browser consumers:
 ```http
 GET /log-viewer/tail/poll?file=/path/to/laravel.log&offset=12345
 ```
+
+One tail call reads at most the newest 2 MB of the file. When more than that is waiting (for
+example `offset=0` on a large log), the older part is skipped and the response has `"skipped": true`.
+Use the download for the whole file.
+
+> Each open Live view holds one PHP worker for up to 90 seconds per connection (SSE), then
+> reconnects. That is fine for a few people looking at logs; do not expose the viewer to many
+> concurrent users on a small PHP-FPM pool.
 
 ## Incoming Log Ingress
 
@@ -679,6 +744,27 @@ Rate-limited to 60 requests per minute by default. Override via `config/logcente
     'middleware' => ['api', 'throttle:120,1'],
 ],
 ```
+
+The token is read from the `X-LogCenter-Token` header (`LOGCENTER_INCOMING_AUTH_HEADER`) or from
+`Authorization: Bearer`. With `LOGCENTER_INCOMING_AUTH_ENABLED=true` (the default) and no token set,
+every request is rejected with 401.
+
+Things to know before you expose the endpoint:
+
+- **Use a long random token and HTTPS.** Anyone who has the token can post messages to your
+  Telegram, Bale or Mattermost channel. Do not turn `LOGCENTER_INCOMING_AUTH_ENABLED` off on a
+  public URL.
+- **Limits:** `message` up to 10,000 characters, `trace` up to 65,536, at most 20 `tags` of up to
+  100 characters each. The total size is bounded by your web server's request body limit.
+- **Responses:** `202` accepted (`"queued": true` when the queue is on), `401` wrong or missing
+  token, `422` validation error, `502` delivery failed, `503` delivery failed and worth retrying.
+  A failed delivery answers `Failed to dispatch log.` only; the provider's error text is written to
+  the [failure channel](#failure-channel), not sent to the client.
+- **Routing:** a client may set `meta.logcenter_topic_id` to choose the Telegram topic and
+  `fingerprint` to control grouping and [suppression](#alert-suppression). Treat ingress clients as
+  trusted senders.
+- Incoming payloads go through the same masking as local logs.
+- Turn on the [queue](#queue-dispatch): without it, each request waits for the provider.
 
 ## Custom Transports
 
@@ -869,6 +955,23 @@ composer lint:fix      # fix code style
 
 All transport tests use Laravel's `Http::fake()` — no real network calls are made.
 
+## Running at Scale
+
+A short checklist for production traffic:
+
+| Concern | What to do |
+|---|---|
+| Sends block the request | Turn on the [queue](#queue-dispatch) (`LOGCENTER_QUEUE_ENABLED=true`) and run a worker for the `logs` queue. |
+| Destination is down or rate-limiting | The [circuit breaker](#circuit-breaker) is on by default. Add a [fallback driver](#fallback-transport). |
+| The same error thousands of times | Turn on [suppression](#alert-suppression). Telegram allows roughly 20 messages per minute to a group; anything above that is rejected with HTTP 429. |
+| Several servers or workers | Point `LOGCENTER_SUPPRESSION_STORE` and `LOGCENTER_CIRCUIT_BREAKER_STORE` at a shared store such as Redis. With a per-process or per-server store, each one counts on its own. |
+| Too many low-value logs | Keep `LOGCENTER_LEVEL=error` (the default) or higher. Sending `debug` or `info` to a chat does not scale. |
+| Large log files in the viewer | Files over `LOGCENTER_VIEWER_MAX_FILE_SIZE` (10 MB) are not listed. Use daily log rotation (`LOG_CHANNEL=daily`) rather than raising the limit: a file is parsed into memory, and a search reads every listed file in turn. |
+| Digest on large logs | `logcenter:digest` reads every file up to `LOGCENTER_DIGEST_MAX_FILE_SIZE` (100 MB) into memory in one run. Lower it, or rotate daily, if the scheduled run hits the CLI memory limit. |
+
+Log Center is an alerting channel, not a log store: keep writing the full log to `single`/`daily`
+(or your log platform) in the same stack.
+
 ## Changelog
 
 Please see [CHANGELOG](CHANGELOG.md) for details on what has changed recently.
@@ -879,7 +982,8 @@ Please see [CONTRIBUTING](CONTRIBUTING.md) for details.
 
 ## Security Vulnerabilities
 
-Please review [our security policy](../../security/policy) on how to report security vulnerabilities.
+Please do not open a public issue for a security problem. See [SECURITY.md](SECURITY.md) for how to
+report it privately and for the security notes on the viewer, the ingress endpoint and masking.
 
 ## Credits
 
