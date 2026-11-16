@@ -516,7 +516,8 @@ with `LOGCENTER_FORMATTER=name` or a driver's `formatter` key.
 3. **No real HTTP in tests** — use Laravel's `Http::fake()`.
 4. **strict_types=1** — all new PHP files must declare strict types.
 5. **Masking fails closed** — a failed `preg_*` call in `PayloadProcessor` must never return the unmasked text.
-6. **Bounded reads** — viewer endpoints never read more than a configured or fixed number of bytes from a file the client names.
+6. **Bounded reads** — viewer endpoints never read more than a configured or fixed number of bytes from a file the client names; the digest streams files and never builds a list of all entries.
+7. **No unbounded workers** — a request must not hold a PHP worker for long unless it is capped (`viewer.live.max_connections`).
 
 ---
 

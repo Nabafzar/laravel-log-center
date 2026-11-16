@@ -18,6 +18,12 @@ final class DigestBuilder
 {
     private const TITLE_LENGTH = 160;
 
+    /** Most distinct issues tracked in one run; the rest are only counted. */
+    private const MAX_ISSUES = 5000;
+
+    /** Most issues remembered from before the period, to tell new ones apart. */
+    private const MAX_SEEN = 20000;
+
     public function __construct(
         private readonly LogFileRepository $files,
     ) {}
@@ -29,7 +35,8 @@ final class DigestBuilder
      *     total: int,
      *     levels: array<string, int>,
      *     issues: list<array{level: string, count: int, title: string, location: ?string, new: bool, fingerprint: string}>,
-     *     files: int
+     *     files: int,
+     *     omitted: int
      * }
      */
     public function build(CarbonImmutable $since, CarbonImmutable $until, string $minLevel = 'warning'): array
@@ -37,38 +44,83 @@ final class DigestBuilder
         $allowed = $this->levelsFrom($minLevel);
         $repository = $this->files->withMaxFileSize($this->maxFileSize());
         $files = $repository->all();
-        $entries = collect();
-
-        foreach (array_keys($files) as $path) {
-            $entries = $entries->concat(
-                $repository->entries((string) $path)->filter(static fn (array $entry): bool => in_array($entry['level'] ?? '', $allowed, true)),
-            );
-        }
-
-        $levels = [];
-        $issues = [];
         $timezone = (string) config('app.timezone', 'UTC');
 
-        foreach ($repository->groupedEntries($entries->values()) as $group) {
-            $times = $group['items']
-                ->map(fn (array $entry): ?CarbonImmutable => $this->time($entry['timestamp'] ?? null, $timezone))
-                ->filter();
-            $inPeriod = $times->filter(static fn (CarbonImmutable $time): bool => $time->gte($since) && $time->lt($until))->count();
+        // One entry at a time: a log of 100 MB must not become 100 MB of arrays.
+        // Only a small summary per issue is kept, and the number of issues is
+        // capped, because messages with ids in them make every line "unique".
+        $groups = [];
+        $levels = [];
+        $omitted = 0;
+        $seen = [];
 
-            if ($inPeriod === 0) {
+        foreach (array_keys($files) as $path) {
+            foreach ($repository->stream((string) $path) as $entry) {
+                $level = (string) ($entry['level'] ?? '');
+
+                if (! in_array($level, $allowed, true)) {
+                    continue;
+                }
+
+                $fingerprint = (string) ($entry['fingerprint'] ?? '');
+                $time = $this->time($entry['timestamp'] ?? null, $timezone);
+                $inPeriod = $time !== null && $time->gte($since) && $time->lt($until);
+
+                if (! isset($groups[$fingerprint])) {
+                    if (! $inPeriod) {
+                        // Not counted, but remember when it was first seen so a
+                        // later entry in the period is not reported as new.
+                        if ($time !== null && count($seen) < self::MAX_SEEN && (! isset($seen[$fingerprint]) || $time->lt($seen[$fingerprint]))) {
+                            $seen[$fingerprint] = $time;
+                        }
+
+                        continue;
+                    }
+
+                    if (count($groups) >= self::MAX_ISSUES) {
+                        $omitted++;
+                        $levels[$level] = ($levels[$level] ?? 0) + 1;
+
+                        continue;
+                    }
+
+                    $groups[$fingerprint] = [
+                        'level' => $level,
+                        'message' => mb_substr((string) ($entry['message'] ?? ''), 0, self::TITLE_LENGTH * 2),
+                        'exception' => null,
+                        'count' => 0,
+                        'first' => isset($seen[$fingerprint]) && $seen[$fingerprint]->lt($time) ? $seen[$fingerprint] : $time,
+                    ];
+                    unset($seen[$fingerprint]);
+                }
+
+                if ($time !== null && ($groups[$fingerprint]['first'] === null || $time->lt($groups[$fingerprint]['first']))) {
+                    $groups[$fingerprint]['first'] = $time;
+                }
+
+                if ($inPeriod) {
+                    $groups[$fingerprint]['count']++;
+                    $levels[$level] = ($levels[$level] ?? 0) + 1;
+                    $groups[$fingerprint]['exception'] = $this->summary($entry['exception'] ?? null);
+                }
+            }
+        }
+
+        $issues = [];
+
+        foreach ($groups as $fingerprint => $group) {
+            if ($group['count'] === 0) {
                 continue;
             }
 
-            $level = (string) $group['level'];
-            $levels[$level] = ($levels[$level] ?? 0) + $inPeriod;
             $issues[] = [
-                'level' => $level,
-                'count' => $inPeriod,
+                'level' => $group['level'],
+                'count' => $group['count'],
                 'title' => $this->title($group),
-                'location' => $this->location($group['exception'] ?? null),
+                'location' => $this->location($group['exception']),
                 // New: never seen before this period in the files still kept.
-                'new' => $times->min()?->gte($since) ?? true,
-                'fingerprint' => (string) $group['fingerprint'],
+                'new' => $group['first']?->gte($since) ?? true,
+                'fingerprint' => (string) $fingerprint,
             ];
         }
 
@@ -82,13 +134,14 @@ final class DigestBuilder
             'levels' => $levels,
             'issues' => $issues,
             'files' => count($files),
+            'omitted' => $omitted,
         ];
     }
 
     /**
      * The digest as one log message, so every driver and formatter can send it.
      *
-     * @param  array{since: CarbonImmutable, until: CarbonImmutable, total: int, levels: array<string, int>, issues: list<array<string, mixed>>, files: int}  $digest
+     * @param  array{since: CarbonImmutable, until: CarbonImmutable, total: int, levels: array<string, int>, issues: list<array<string, mixed>>, files: int, omitted?: int}  $digest
      */
     public function toPayload(array $digest, string $label, int $top = 10): LogPayload
     {
@@ -105,7 +158,7 @@ final class DigestBuilder
     }
 
     /**
-     * @param  array{since: CarbonImmutable, until: CarbonImmutable, total: int, levels: array<string, int>, issues: list<array<string, mixed>>, files: int}  $digest
+     * @param  array{since: CarbonImmutable, until: CarbonImmutable, total: int, levels: array<string, int>, issues: list<array<string, mixed>>, files: int, omitted?: int}  $digest
      */
     public function text(array $digest, string $label, int $top = 10): string
     {
@@ -142,6 +195,10 @@ final class DigestBuilder
         $more = count($issues) - max(1, $top);
         if ($more > 0) {
             $lines[] = '… and '.$more.' more '.($more === 1 ? 'issue' : 'issues').'.';
+        }
+
+        if (($digest['omitted'] ?? 0) > 0) {
+            $lines[] = number_format((int) $digest['omitted']).' more entries belong to issues beyond the first '.number_format(self::MAX_ISSUES).' and are only counted above.';
         }
 
         if ($url = $this->viewerUrl()) {
@@ -183,6 +240,26 @@ final class DigestBuilder
         $title = preg_replace('/\s+/', ' ', $title) ?? $title;
 
         return $title === '' ? '[empty message]' : (mb_strlen($title) > self::TITLE_LENGTH ? rtrim(mb_substr($title, 0, self::TITLE_LENGTH - 1)).'…' : $title);
+    }
+
+    /**
+     * Keep the few exception fields the digest prints, so a group does not
+     * hold on to anything large from its last entry.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function summary(mixed $exception): ?array
+    {
+        if (! is_array($exception)) {
+            return null;
+        }
+
+        return [
+            'class' => is_string($exception['class'] ?? null) ? $exception['class'] : null,
+            'message' => mb_substr((string) ($exception['message'] ?? ''), 0, self::TITLE_LENGTH * 2),
+            'file' => is_string($exception['file'] ?? null) ? $exception['file'] : null,
+            'line' => $exception['line'] ?? null,
+        ];
     }
 
     private function location(mixed $exception): ?string

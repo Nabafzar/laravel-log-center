@@ -216,4 +216,43 @@ LOG);
     {
         file_put_contents($this->directory.'/laravel.log', $contents);
     }
+
+    public function test_it_keeps_memory_flat_on_a_large_log(): void
+    {
+        config()->set('logcenter.viewer.max_file_size', 0);
+        config()->set('logcenter.digest.max_file_size', 0);
+        $line = '[2026-10-10 10:00:00] local.ERROR: Gateway timeout for order %d '.str_repeat('x', 400)."\n";
+        $handle = fopen($this->directory.'/laravel.log', 'w');
+        for ($i = 0; $i < 40000; $i++) {
+            fwrite($handle, sprintf($line, $i % 50));
+        }
+        fclose($handle);
+        $this->assertGreaterThan(16 * 1024 * 1024, filesize($this->directory.'/laravel.log'));
+        $fake = LogCenter::fake();
+
+        $before = memory_get_usage();
+        $peakBefore = memory_get_peak_usage();
+        Artisan::call('logcenter:digest');
+        $grew = memory_get_peak_usage() - max($before, $peakBefore);
+
+        $this->assertStringContainsString('40,000 entries · 50 issues', $fake->sent()->first()->payload->message);
+        // The file is 16 MB+; parsing it whole needed far more than that.
+        $this->assertLessThan(8 * 1024 * 1024, $grew);
+    }
+
+    public function test_issues_beyond_the_cap_are_counted_but_not_listed(): void
+    {
+        $handle = fopen($this->directory.'/laravel.log', 'w');
+        for ($i = 0; $i < 5100; $i++) {
+            fwrite($handle, '[2026-10-10 10:00:00] local.ERROR: Unique failure '.$i."\n");
+        }
+        fclose($handle);
+        $fake = LogCenter::fake();
+
+        Artisan::call('logcenter:digest');
+
+        $message = $fake->sent()->first()->payload->message;
+        $this->assertStringContainsString('5,100 entries · 5000 issues', $message);
+        $this->assertStringContainsString('100 more entries belong to issues beyond the first 5,000', $message);
+    }
 }

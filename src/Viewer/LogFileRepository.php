@@ -400,62 +400,91 @@ final class LogFileRepository
      */
     private function readEntries(string $path, int $from): array
     {
-        $handle = @fopen($path, 'r');
-
-        if ($handle === false) {
-            return [[], $from];
-        }
-
-        fseek($handle, $from);
         $entries = [];
-        $current = null;
         $lastStart = $from;
 
-        while (true) {
-            $position = ftell($handle);
-            $raw = fgets($handle);
-
-            if ($raw === false) {
-                break;
-            }
-
-            $line = rtrim($raw, "\r\n");
-
-            if ($line === '') {
-                if ($current !== null) {
-                    $current['lines'][] = '';
-                }
-
-                continue;
-            }
-
-            if ($this->isHeaderLine($line, $header)) {
-                if ($current !== null) {
-                    $entries[] = $this->buildEntry($current) + ['offset' => $current['offset']];
-                }
-
-                $current = [
-                    'header' => $header,
-                    'lines' => [$line],
-                    'offset' => (int) $position,
-                ];
-                $lastStart = (int) $position;
-
-                continue;
-            }
-
-            if ($current !== null) {
-                $current['lines'][] = $line;
-            }
-        }
-
-        fclose($handle);
-
-        if ($current !== null) {
-            $entries[] = $this->buildEntry($current) + ['offset' => $current['offset']];
+        foreach ($this->entryStream($path, $from) as $entry) {
+            $entries[] = $entry;
+            $lastStart = $entry['offset'];
         }
 
         return [$entries, $lastStart];
+    }
+
+    /**
+     * Entries of one allowed file, one at a time. Memory stays at the size of a
+     * single entry however large the file is, which is what the digest needs
+     * for logs far bigger than the viewer's own limit.
+     *
+     * @return \Generator<int, array<string, mixed>>
+     */
+    public function stream(string $file): \Generator
+    {
+        $path = $this->resolvePath($file);
+
+        if ($path !== null) {
+            yield from $this->entryStream($path, 0);
+        }
+    }
+
+    /**
+     * @return \Generator<int, array<string, mixed>>
+     */
+    private function entryStream(string $path, int $from): \Generator
+    {
+        $handle = @fopen($path, 'r');
+
+        if ($handle === false) {
+            return;
+        }
+
+        try {
+            fseek($handle, $from);
+            $current = null;
+
+            while (true) {
+                $position = ftell($handle);
+                $raw = fgets($handle);
+
+                if ($raw === false) {
+                    break;
+                }
+
+                $line = rtrim($raw, "\r\n");
+
+                if ($line === '') {
+                    if ($current !== null) {
+                        $current['lines'][] = '';
+                    }
+
+                    continue;
+                }
+
+                if ($this->isHeaderLine($line, $header)) {
+                    if ($current !== null) {
+                        yield $this->buildEntry($current) + ['offset' => $current['offset']];
+                    }
+
+                    $current = [
+                        'header' => $header,
+                        'lines' => [$line],
+                        'offset' => (int) $position,
+                    ];
+
+                    continue;
+                }
+
+                if ($current !== null) {
+                    $current['lines'][] = $line;
+                }
+            }
+
+            if ($current !== null) {
+                yield $this->buildEntry($current) + ['offset' => $current['offset']];
+            }
+        } finally {
+            fclose($handle);
+        }
     }
 
     /**

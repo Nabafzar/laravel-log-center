@@ -374,4 +374,41 @@ LOG);
             ->assertOk()
             ->assertJson(['entries' => [], 'offset' => 0]);
     }
+
+    public function test_the_streaming_endpoint_is_off_unless_sse_is_chosen(): void
+    {
+        $this->get('/log-viewer/tail')->assertNotFound();
+
+        $directory = $this->logDirectory('logcenter-feature-transport-tests');
+        file_put_contents($directory.'/transport.log', "[2026-05-08 10:00:00] local.ERROR: Page\n");
+        config()->set('logcenter.viewer.paths', [$directory]);
+
+        $this->get('/log-viewer')->assertOk()->assertSee('data-transport="poll"', false);
+    }
+
+    public function test_sse_streams_are_capped_and_extra_viewers_get_429(): void
+    {
+        config()->set('logcenter.viewer.live.transport', 'sse');
+        config()->set('logcenter.viewer.live.max_connections', 2);
+
+        $this->get('/log-viewer/tail')->assertOk();
+        $this->get('/log-viewer/tail')->assertOk();
+        $this->get('/log-viewer/tail')->assertStatus(429)->assertHeader('Retry-After', '5');
+    }
+
+    public function test_poll_with_a_negative_offset_starts_at_the_end_of_the_file(): void
+    {
+        $directory = $this->logDirectory('logcenter-feature-poll-tests');
+        $file = $directory.'/poll.log';
+        file_put_contents($file, "[2026-05-08 10:00:00] local.ERROR: Old entry\n");
+        config()->set('logcenter.viewer.paths', [$directory]);
+
+        $this->getJson('/log-viewer/tail/poll?offset=-1&file='.urlencode($file))
+            ->assertOk()
+            ->assertExactJson(['entries' => [], 'offset' => filesize($file), 'rotated' => false]);
+
+        file_put_contents($file, "[2026-05-08 10:01:00] local.ERROR: New entry\n", FILE_APPEND);
+
+        $this->getJson('/log-viewer/tail/poll?offset=0&file='.urlencode($file))->assertOk()->assertJsonCount(2, 'entries');
+    }
 }

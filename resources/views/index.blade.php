@@ -28,6 +28,7 @@
     $downloadUrl = $selectedFile ? route('logcenter.viewer.download', ['file' => $selectedFile]) : null;
     $tailUrl = $selectedFile ? route('logcenter.viewer.tail', ['file' => $selectedFile]) : null;
     $tailPollUrl = $selectedFile ? route('logcenter.viewer.tail.poll', ['file' => $selectedFile]) : null;
+    $liveTransport = strtolower(trim((string) config('logcenter.viewer.live.transport', 'poll'))) === 'sse' ? 'sse' : 'poll';
 
     $baseQuery = request()->query();
     $withQuery = static function (array $overrides) use ($baseQuery): string {
@@ -518,7 +519,7 @@
 
     <div class="topbar-actions">
         @if($tailUrl)
-            <button type="button" class="btn" id="liveBtn" aria-pressed="false" data-tail-url="{{ $tailUrl }}" data-poll-url="{{ $tailPollUrl }}" title="Stream new entries as they are written">
+            <button type="button" class="btn" id="liveBtn" aria-pressed="false" data-tail-url="{{ $tailUrl }}" data-poll-url="{{ $tailPollUrl }}" data-transport="{{ $liveTransport }}" title="Stream new entries as they are written">
                 <span class="live-dot" aria-hidden="true"></span>
                 <span data-live-label>Live</span>
                 <span class="live-count" data-live-count hidden>0</span>
@@ -1357,22 +1358,30 @@
             }
         };
         var startSse = function () {
+            var opened = false;
             source = new EventSource(liveButton.dataset.tailUrl + (offset >= 0 ? '&offset=' + offset : ''));
-            source.onopen = function () { if (received === 0) setStatus('Live — waiting for new entries…'); };
+            source.onopen = function () { opened = true; if (received === 0) setStatus('Live — waiting for new entries…'); };
             source.onmessage = function (event) { try { apply(JSON.parse(event.data)); } catch (e) {} };
             source.onerror = function () {
                 source.close();
                 source = null;
-                if (live) { setStatus('Connection lost — reconnecting…'); setTimeout(function () { if (live) startSse(); }, 3000); }
+                if (!live) return;
+                // Never connected: the server is full or has no stream. Poll instead.
+                if (!opened) { setStatus('Live — polling'); startPoll(); return; }
+                setStatus('Connection lost — reconnecting…');
+                setTimeout(function () { if (live) startSse(); }, 3000);
             };
         };
         var startPoll = function () {
             var poll = function () {
-                fetch(liveButton.dataset.pollUrl + '&offset=' + Math.max(0, offset), { headers: { Accept: 'application/json' } })
+                // offset -1 asks for the current end of the file, so only entries
+                // written from now on appear.
+                fetch(liveButton.dataset.pollUrl + '&offset=' + offset, { headers: { Accept: 'application/json' } })
                     .then(function (response) { return response.json(); })
-                    .then(apply)
+                    .then(function (result) { if (result && result.skipped) setStatus('Some entries were skipped: more than 2 MB arrived at once'); apply(result); })
                     .catch(function () { setStatus('Connection lost — retrying…'); });
             };
+            if (pollTimer) return;
             pollTimer = setInterval(poll, 2500);
             poll();
         };
@@ -1386,7 +1395,7 @@
             feed.hidden = !live && received === 0;
             if (live) {
                 setStatus('Connecting…');
-                if (typeof EventSource !== 'undefined') { startSse(); } else { startPoll(); }
+                if (liveButton.dataset.transport === 'sse' && typeof EventSource !== 'undefined') { startSse(); } else { startPoll(); }
             } else {
                 stop();
                 setStatus(received > 0 ? 'Paused · ' + received + ' new entries' : 'Paused');

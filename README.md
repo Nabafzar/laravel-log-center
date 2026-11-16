@@ -696,8 +696,20 @@ Every viewer response is sent with `Cache-Control: no-store`, `X-Frame-Options: 
 `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`, because the pages contain log
 data and the URL contains the file path and search term.
 
-**Live Tail** — click the **Live** button to stream new entries in real time via SSE (falls back
-to polling automatically).
+**Live Tail** — click the **Live** button to see new entries as they are written. By default the page
+polls every 2.5 seconds with short requests, so an open Live view never holds a PHP worker. Only
+entries written after you press the button appear.
+
+```dotenv
+LOGCENTER_VIEWER_LIVE_TRANSPORT=poll        # poll (default) or sse
+LOGCENTER_VIEWER_LIVE_MAX_CONNECTIONS=3     # sse only: simultaneous streams
+LOGCENTER_VIEWER_LIVE_MAX_SECONDS=30        # sse only: length of one stream before it reconnects
+```
+
+`sse` streams over one connection, which is a little faster, but each open view keeps a PHP worker
+busy for up to `MAX_SECONDS`. At most `MAX_CONNECTIONS` streams run at once (the cap needs a cache
+store with locks, such as Redis, file or database); further viewers get `429` and the page falls
+back to polling. The `/tail` endpoint answers 404 unless `sse` is chosen.
 
 For non-browser consumers:
 
@@ -705,13 +717,12 @@ For non-browser consumers:
 GET /log-viewer/tail/poll?file=/path/to/laravel.log&offset=12345
 ```
 
+`offset=-1` returns the current end of the file without entries, to start from now.
+
 One tail call reads at most the newest 2 MB of the file. When more than that is waiting (for
 example `offset=0` on a large log), the older part is skipped and the response has `"skipped": true`.
 Use the download for the whole file.
 
-> Each open Live view holds one PHP worker for up to 90 seconds per connection (SSE), then
-> reconnects. That is fine for a few people looking at logs; do not expose the viewer to many
-> concurrent users on a small PHP-FPM pool.
 
 ## Incoming Log Ingress
 
@@ -967,7 +978,8 @@ A short checklist for production traffic:
 | Several servers or workers | Point `LOGCENTER_SUPPRESSION_STORE` and `LOGCENTER_CIRCUIT_BREAKER_STORE` at a shared store such as Redis. With a per-process or per-server store, each one counts on its own. |
 | Too many low-value logs | Keep `LOGCENTER_LEVEL=error` (the default) or higher. Sending `debug` or `info` to a chat does not scale. |
 | Large log files in the viewer | Files over `LOGCENTER_VIEWER_MAX_FILE_SIZE` (10 MB) are not listed. Use daily log rotation (`LOG_CHANNEL=daily`) rather than raising the limit: a file is parsed into memory, and a search reads every listed file in turn. |
-| Digest on large logs | `logcenter:digest` reads every file up to `LOGCENTER_DIGEST_MAX_FILE_SIZE` (100 MB) into memory in one run. Lower it, or rotate daily, if the scheduled run hits the CLI memory limit. |
+| Digest on large logs | `logcenter:digest` reads each file line by line and keeps a small summary per issue, so memory does not grow with the file. Up to 5,000 distinct issues are listed; further ones are counted only. Files over `LOGCENTER_DIGEST_MAX_FILE_SIZE` (100 MB) are skipped; `0` removes the limit. Run time still grows with size, so rotate daily. |
+| Many people on the Live view | The default `poll` transport costs one short request per viewer every 2.5 seconds. Keep `sse` for a few viewers only. |
 
 Log Center is an alerting channel, not a log store: keep writing the full log to `single`/`daily`
 (or your log platform) in the same stack.

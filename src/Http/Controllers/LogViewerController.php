@@ -4,15 +4,20 @@ declare(strict_types=1);
 
 namespace Nabafzar\LogCenter\Http\Controllers;
 
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\View\View;
 use Nabafzar\LogCenter\Viewer\AiPrompt;
 use Nabafzar\LogCenter\Viewer\CodeSnippet;
 use Nabafzar\LogCenter\Viewer\LogFileRepository;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\StreamedResponse;
+use Throwable;
 
 final class LogViewerController extends Controller
 {
@@ -107,11 +112,24 @@ final class LogViewerController extends Controller
 
     /**
      * Server-Sent Events stream for real-time log tail.
-     * Streams new entries as they appear in the file, up to 90 seconds per
-     * connection. The client should reconnect using the last received offset.
+     * Streams new entries as they appear in the file, for at most
+     * `viewer.live.max_seconds` per connection. The client should reconnect
+     * using the last received offset.
+     *
+     * Every open stream keeps one PHP worker busy, so the endpoint exists only
+     * with `viewer.live.transport` set to `sse`, and the number of simultaneous
+     * streams is capped by `viewer.live.max_connections`.
      */
-    public function tail(Request $request): StreamedResponse
+    public function tail(Request $request): StreamedResponse|Response
     {
+        abort_unless($this->liveTransport() === 'sse', Response::HTTP_NOT_FOUND);
+
+        $slot = $this->acquireStreamSlot();
+
+        if ($slot === false) {
+            return response('Too many live streams.', Response::HTTP_TOO_MANY_REQUESTS, ['Retry-After' => '5']);
+        }
+
         $file = $this->queryString($request, 'file');
         $offset = (int) $this->queryString($request, 'offset', '-1');
 
@@ -120,59 +138,115 @@ final class LogViewerController extends Controller
             $offset = $path !== null ? (@filesize($path) ?: 0) : 0;
         }
 
-        return response()->stream(function () use ($file, $offset): void {
-            @set_time_limit(0);
+        $maxSeconds = $this->liveMaxSeconds();
+
+        return response()->stream(function () use ($file, $offset, $slot, $maxSeconds): void {
+            @set_time_limit($maxSeconds + 30);
             @ignore_user_abort(true);
 
-            while (ob_get_level() > 0) {
-                ob_end_flush();
+            // Free the stream slot even when the
+            // client disconnects mid-loop (the lock also expires on its own).
+            try {
+                $this->streamTail($file, $offset, $maxSeconds);
+            } finally {
+                $slot?->release();
             }
-
-            // Send something straight away so the browser can confirm the
-            // connection instead of waiting for the first heartbeat.
-            echo "retry: 3000\n: connected\n\n";
-            flush();
-
-            $iterations = 0;
-            $maxIterations = 90;
-
-            while ($iterations < $maxIterations) {
-                $result = $this->files->tailFrom($file, $offset);
-                $offset = $result['offset'];
-
-                if (! empty($result['entries']) || $result['rotated']) {
-                    $payload = json_encode([
-                        'entries' => $result['entries'],
-                        'offset' => $offset,
-                        'rotated' => $result['rotated'],
-                    ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
-
-                    echo "data: {$payload}\n\n";
-                    flush();
-                }
-
-                $iterations++;
-
-                if ($iterations % 10 === 0) {
-                    echo 'data: '.json_encode(['heartbeat' => true, 'offset' => $offset])."\n\n";
-                    flush();
-                }
-
-                if (connection_aborted()) {
-                    break;
-                }
-
-                sleep(1);
-            }
-
-            echo 'data: '.json_encode(['done' => true, 'offset' => $offset])."\n\n";
-            flush();
         }, 200, [
             'Content-Type' => 'text/event-stream',
             'Cache-Control' => 'no-cache, no-store',
             'X-Accel-Buffering' => 'no',
             'Connection' => 'keep-alive',
         ]);
+    }
+
+    private function streamTail(string $file, int $offset, int $maxSeconds): void
+    {
+        while (ob_get_level() > 0) {
+            ob_end_flush();
+        }
+
+        // Send something straight away so the browser can confirm the
+        // connection instead of waiting for the first heartbeat.
+        echo "retry: 3000\n: connected\n\n";
+        flush();
+
+        $iterations = 0;
+        $maxIterations = $maxSeconds;
+
+        while ($iterations < $maxIterations) {
+            $result = $this->files->tailFrom($file, $offset);
+            $offset = $result['offset'];
+
+            if (! empty($result['entries']) || $result['rotated']) {
+                $payload = json_encode([
+                    'entries' => $result['entries'],
+                    'offset' => $offset,
+                    'rotated' => $result['rotated'],
+                ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+
+                echo "data: {$payload}\n\n";
+                flush();
+            }
+
+            $iterations++;
+
+            if ($iterations % 10 === 0) {
+                echo 'data: '.json_encode(['heartbeat' => true, 'offset' => $offset])."\n\n";
+                flush();
+            }
+
+            if (connection_aborted()) {
+                break;
+            }
+
+            sleep(1);
+        }
+
+        echo 'data: '.json_encode(['done' => true, 'offset' => $offset])."\n\n";
+        flush();
+    }
+
+    private function liveTransport(): string
+    {
+        return strtolower(trim((string) config('logcenter.viewer.live.transport', 'poll'))) === 'sse' ? 'sse' : 'poll';
+    }
+
+    private function liveMaxSeconds(): int
+    {
+        $seconds = config('logcenter.viewer.live.max_seconds');
+
+        return is_numeric($seconds) && (int) $seconds > 0 ? min(300, (int) $seconds) : 30;
+    }
+
+    /**
+     * Take one of `max_connections` slots, kept as cache locks that expire on
+     * their own if a worker dies. Returns null when the cache store has no
+     * locks (the cap cannot be enforced) and false when every slot is taken.
+     */
+    private function acquireStreamSlot(): Lock|false|null
+    {
+        $max = config('logcenter.viewer.live.max_connections');
+        $max = is_numeric($max) && (int) $max > 0 ? min(50, (int) $max) : 3;
+
+        try {
+            $store = Cache::store();
+
+            if (! $store->getStore() instanceof LockProvider) {
+                return null;
+            }
+
+            for ($slot = 1; $slot <= $max; $slot++) {
+                $lock = $store->getStore()->lock('logcenter:live-tail:'.$slot, $this->liveMaxSeconds() + 60);
+
+                if ($lock->get()) {
+                    return $lock;
+                }
+            }
+        } catch (Throwable) {
+            return null;
+        }
+
+        return false;
     }
 
     /**
@@ -182,7 +256,17 @@ final class LogViewerController extends Controller
     public function tailPoll(Request $request): JsonResponse
     {
         $file = $this->queryString($request, 'file');
-        $offset = max(0, (int) $this->queryString($request, 'offset', '0'));
+        $offset = (int) $this->queryString($request, 'offset', '0');
+
+        // A negative offset means "from now": return the current end of the
+        // file without entries, so a client starts at the newest line.
+        if ($offset < 0) {
+            $path = $this->files->path($file);
+
+            return response()->json(
+                ['entries' => [], 'offset' => $path !== null ? (@filesize($path) ?: 0) : 0, 'rotated' => false],
+            );
+        }
 
         $result = $this->files->tailFrom($file, $offset);
 

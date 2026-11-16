@@ -28,6 +28,8 @@ Reporters are credited in the changelog when a fix is released, unless they pref
   `viewer.paths` pointed at log directories.
 - Source previews (`LOGCENTER_VIEWER_CODE_SNIPPETS`) read PHP files inside `base_path()` and follow
   `APP_DEBUG` by default. Keep them off in production.
+- Live tail polls by default. The optional SSE mode holds one PHP worker per open stream; its
+  simultaneous streams are capped (`LOGCENTER_VIEWER_LIVE_MAX_CONNECTIONS`).
 - The parse cache in `storage/framework/cache/logcenter` holds the same data as the log files.
   Protect it the same way.
 

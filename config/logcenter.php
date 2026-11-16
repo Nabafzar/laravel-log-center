@@ -201,6 +201,18 @@ return [
         'max_files' => env('LOGCENTER_VIEWER_MAX_FILES', 20),
         'max_entry_lines' => env('LOGCENTER_VIEWER_MAX_ENTRY_LINES', 500),
 
+        // Live tail. `poll` (default) sends one short request every few seconds
+        // and never holds a PHP worker. `sse` streams new entries over one
+        // connection, but each open view keeps a worker busy for `max_seconds`,
+        // so the number of simultaneous streams is capped by `max_connections`
+        // (needs a cache store with locks; extra viewers get 429 and fall back
+        // to polling).
+        'live' => [
+            'transport' => env('LOGCENTER_VIEWER_LIVE_TRANSPORT', 'poll'), // poll or sse
+            'max_connections' => env('LOGCENTER_VIEWER_LIVE_MAX_CONNECTIONS', 3),
+            'max_seconds' => env('LOGCENTER_VIEWER_LIVE_MAX_SECONDS', 30),
+        ],
+
         // Keep parsed entries between requests (storage/framework/cache/logcenter),
         // so a large log is only parsed again from where it grew.
         'cache' => env('LOGCENTER_VIEWER_CACHE', true),

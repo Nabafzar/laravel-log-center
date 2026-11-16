@@ -21,6 +21,8 @@ All notable changes to this project are documented in this file. Releases follow
 
 ### Changed
 
+- **Live tail polls by default.** The page used to open a Server-Sent Events stream that kept a PHP worker busy for up to 90 seconds per viewer. It now polls with short requests; `LOGCENTER_VIEWER_LIVE_TRANSPORT=sse` brings the stream back, limited to `LOGCENTER_VIEWER_LIVE_MAX_CONNECTIONS` (3) simultaneous streams of `LOGCENTER_VIEWER_LIVE_MAX_SECONDS` (30), and the page falls back to polling when the server is full. `GET /tail` answers 404 unless `sse` is chosen. `tail/poll?offset=-1` returns the end of the file, so Live starts from now instead of replaying up to 2 MB of old entries
+- **The digest streams log files** instead of parsing each one into memory, so its memory use no longer grows with the file. Up to 5,000 distinct issues are tracked; further entries are counted in the totals and reported as omitted
 - Messages and traces longer than 64 KB are cut before masking, and a request body larger than 32 KB is replaced by a note, so one log cannot put megabytes on the queue or into a webhook call
 - The viewer keeps the parsed entries of one file in memory at a time; a search across many large files no longer holds all of them
 - `LogDispatcher` takes an optional fourth constructor argument (`CircuitBreaker`)

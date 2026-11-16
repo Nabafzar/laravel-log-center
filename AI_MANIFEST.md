@@ -128,13 +128,17 @@ Do not assume config entries are implemented. Known gaps and implementation note
 - `LogCenterHandler` takes `LogDispatcher` and `AttributeResolver` from the
   container (Laravel builds `monolog` driver handlers through it). There is no
   end-to-end test that logs through a real `logging.channels` entry yet.
-- Viewer and digest parse a whole file into memory. `viewer.max_file_size`
-  (10 MB) and `digest.max_file_size` (100 MB) are the only bounds; the digest
-  on many large files can exceed the CLI memory limit. `LogFileRepository`
-  memoizes one parsed file at a time. `tailFrom()` reads at most
-  `TAIL_MAX_BYTES` (2 MB) per call.
-- The live tail SSE endpoint holds a PHP worker for up to 90 seconds per
-  connection.
+- The viewer parses a whole file into memory (`viewer.max_file_size`, 10 MB);
+  `LogFileRepository` memoizes one parsed file at a time and `tailFrom()` reads
+  at most `TAIL_MAX_BYTES` (2 MB) per call. The digest does not: it consumes
+  `LogFileRepository::stream()` (a generator) and keeps one summary per issue,
+  at most `DigestBuilder::MAX_ISSUES` (5000), so memory is flat; run time still
+  grows with file size. Do not turn it back into `entries()`.
+- Live tail: `viewer.live.transport` is `poll` by default. `sse` holds a PHP
+  worker per open stream for `viewer.live.max_seconds`, capped by
+  `viewer.live.max_connections` through cache locks (`LogViewerController::
+  acquireStreamSlot()`; no cap on stores without locks). `/tail` is 404 in
+  poll mode.
 - Suppression uses `has()` then `put()`, which is not atomic: concurrent
   workers can each send the first occurrence.
 
@@ -243,6 +247,7 @@ Global keys:
 - `viewer.max_files`: maximum number of files shown in the sidebar.
 - `viewer.max_file_size`: maximum file size in bytes accepted by the viewer.
 - `viewer.max_entry_lines`: lines kept per entry (longer entries are truncated).
+- `viewer.live.transport` (`poll`|`sse`), `viewer.live.max_connections`, `viewer.live.max_seconds`: live tail mode and SSE limits.
 - `viewer.cache`: keep parsed entries between requests (default on).
 - `viewer.code_snippets`: show source lines around exceptions (PHP files inside `base_path()` only; defaults to `APP_DEBUG`).
 - `viewer.editor`: `vscode`, `cursor`, `phpstorm`, `sublime`, or a URL template with `{file}` and `{line}` for open-in-editor links.
@@ -295,6 +300,9 @@ Global:
 - `LOGCENTER_TRUNCATE_MESSAGE`
 - `LOGCENTER_TRUNCATE_TRACE`
 - `LOGCENTER_VIEWER_ENABLED`
+- `LOGCENTER_VIEWER_LIVE_TRANSPORT`
+- `LOGCENTER_VIEWER_LIVE_MAX_CONNECTIONS`
+- `LOGCENTER_VIEWER_LIVE_MAX_SECONDS`
 - `LOGCENTER_VIEWER_ROUTE_PREFIX`
 - `LOGCENTER_VIEWER_AUTH_ENABLED`
 - `LOGCENTER_VIEWER_PATH`
@@ -462,7 +470,7 @@ Before tagging a release:
 
 - `composer validate` passes.
 - PHP syntax checks pass for all `src` and `config` PHP files.
-- Unit and integration tests pass (currently 367 tests / 1059 assertions).
+- Unit and integration tests pass (currently 372 tests / 1076 assertions).
 - README documents installation, Laravel channel setup, environment variables,
   supported drivers, extension examples, and security notes. ✓
 - `SECURITY.md` describes private reporting and the security notes. ✓
