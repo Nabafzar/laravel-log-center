@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. Releases follow
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-23
+
 ### Security
 
 - **Secret masking could be switched off by the text itself** — an unclosed quote followed by backslashes, or a very long quoted value after a sensitive key, made the masking pattern fail, and the whole message or trace was then sent unmasked. The pattern no longer backtracks, an unclosed quote masks the rest of its line, and masking now fails closed: text that cannot be processed is replaced, never sent as it is
