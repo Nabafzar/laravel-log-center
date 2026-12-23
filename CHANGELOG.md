@@ -13,7 +13,8 @@ All notable changes to this project are documented in this file. Releases follow
 - **Viewer file names** — a `file` value with a stream wrapper (`ftp://`, `phar://`, `php://`) is rejected before any filesystem call, and a null byte answers 404 instead of a server error
 - **Viewer response headers** — `Cache-Control: no-store`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on every viewer response
 - **Incoming endpoint** — a failed delivery no longer returns the provider's error text to the client (it answers `Failed to dispatch log.`; details stay in the failure channel). `trace` is limited to 65,536 characters and `tags` to 20 items
-- Added `SECURITY.md`
+- Added a security policy (`SECURITY.md`) with private reporting instructions
+- CI actions are pinned to commit SHAs and run with a read-only token; added a weekly `composer audit` and CodeQL workflow scan, and Dependabot updates
 
 ### Added
 

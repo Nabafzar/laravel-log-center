@@ -9,12 +9,16 @@ Security fixes are released for the latest `1.x` version.
 Please do not open a public issue, discussion or pull request for a security problem.
 
 Report it privately through GitHub: open the repository's **Security** tab and choose
-**Report a vulnerability** (GitHub private vulnerability reporting). Include:
+**Report a vulnerability** (GitHub private vulnerability reporting). If that option is not available,
+email `s.a.mahmoudzadeh@gmail.com` with the subject `[SECURITY] laravel-log-center`. Include:
 
 - the package version, PHP version and Laravel version;
 - which part is affected (a transport, masking, the log viewer, the incoming endpoint);
 - steps to reproduce, or a proof of concept;
 - what an attacker gains.
+
+Expect an acknowledgement within 7 days and an assessment within 14 days. Please allow up to 90 days
+for a fix before disclosing the issue publicly.
 
 Reporters are credited in the changelog when a fix is released, unless they prefer not to be.
 
